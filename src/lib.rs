@@ -7,13 +7,16 @@
 //! ## Why
 //! Tiles and rooms are the two core abstractions in PLATO.
 //! Without a bridge, they're isolated data structures.
-//! This crate makes them a pipeline: mint → validate → room → train.
 //!
 //! ## API
-//! ```ignore
-//! let bridge = TileRoomBridge::new();
-//! bridge.feed_tile(&mut store, &mut room, tile);
-//! let room_tiles = bridge.export_room_tiles(&store, &room);
+//! ```
+//! use plato_tile_room_bridge::*;
+//!
+//! let mut store = TileStore::new();
+//! let mut room = Room::new("r1", "Dojo", "plato");
+//! let tile = StoredTile::new("t1", "What is a tile?", "A unit of knowledge.", "plato", 0.9);
+//! TileRoomBridge::feed_tile(&mut store, &mut room, tile);
+//! assert_eq!(TileRoomBridge::export_room_tiles(&store, &room).len(), 1);
 //! ```
 
 /// A room that holds tiles.
@@ -123,9 +126,25 @@ impl TileStore {
         TileStore { tiles: Vec::new() }
     }
 
-    pub fn insert(&mut self, tile: StoredTile) -> &StoredTile {
-        self.tiles.push(tile);
-        self.tiles.last().unwrap()
+    /// Adds a tile. A tile with the same id is replaced, and the new one
+    /// stays in the rooms that the old one was in.
+    pub fn insert(&mut self, mut tile: StoredTile) -> &StoredTile {
+        let at = match self.tiles.iter().position(|t| t.id == tile.id) {
+            Some(at) => {
+                for room in &self.tiles[at].room_ids {
+                    if !tile.room_ids.contains(room) {
+                        tile.room_ids.push(room.clone());
+                    }
+                }
+                self.tiles[at] = tile;
+                at
+            }
+            None => {
+                self.tiles.push(tile);
+                self.tiles.len() - 1
+            }
+        };
+        &self.tiles[at]
     }
 
     pub fn get(&self, id: &str) -> Option<&StoredTile> {
@@ -171,30 +190,39 @@ pub struct TileRoomBridge;
 impl TileRoomBridge {
     /// Feed a tile into a room. Updates both the room's tile list and the tile's room membership.
     /// Returns FeedResult describing what happened.
+    ///
+    /// Feeding a stored tile again, to the same or another room, is fine. A
+    /// different tile under a stored id is refused: nothing changes.
     pub fn feed_tile(store: &mut TileStore, room: &mut Room, tile: StoredTile) -> FeedResult {
-        if room.is_full() {
-            return FeedResult::RoomFull;
+        if !tile.confidence.is_finite() {
+            return FeedResult::InvalidConfidence;
         }
-
         let tile_id = tile.id.clone();
         let room_id = room.id.clone();
 
-        // Check if tile already exists in store
-        if store.get(&tile_id).is_some() {
-            // Add room to existing tile's membership
-            if let Some(existing) = store.get_mut(&tile_id) {
-                if !existing.room_ids.contains(&room_id) {
-                    existing.room_ids.push(room_id.clone());
-                }
-            }
-        } else {
-            let mut new_tile = tile;
-            new_tile.room_ids.push(room_id.clone());
-            store.insert(new_tile);
+        let same = store.get(&tile_id).map(|old| {
+            old.question == tile.question
+                && old.answer == tile.answer
+                && old.domain == tile.domain
+                && old.confidence == tile.confidence
+        });
+        if same == Some(false) {
+            return FeedResult::IdConflict;
+        }
+        let listed = room.tile_ids.contains(&tile_id);
+        if !listed && room.is_full() {
+            return FeedResult::RoomFull;
         }
 
-        // Add tile to room
-        if !room.tile_ids.contains(&tile_id) {
+        if same.is_none() {
+            store.insert(tile);
+        }
+        if let Some(stored) = store.get_mut(&tile_id) {
+            if !stored.room_ids.contains(&room_id) {
+                stored.room_ids.push(room_id.clone());
+            }
+        }
+        if !listed {
             room.tile_ids.push(tile_id.clone());
         }
 
@@ -213,31 +241,33 @@ impl TileRoomBridge {
         to: &mut Room,
         tile_id: &str,
     ) -> TransferResult {
-        if !from.tile_ids.contains(&tile_id.to_string()) {
+        if !from.tile_ids.iter().any(|id| id == tile_id) {
             return TransferResult::NotInSource;
+        }
+        if to.id == from.id || to.tile_ids.iter().any(|id| id == tile_id) {
+            return TransferResult::AlreadyInDest;
         }
         if to.is_full() {
             return TransferResult::DestFull;
         }
-        if to.tile_ids.contains(&tile_id.to_string()) {
-            return TransferResult::AlreadyInDest;
+        let Some(tile) = store.get_mut(tile_id) else {
+            return TransferResult::NotInStore;
+        };
+        tile.room_ids.retain(|id| *id != from.id);
+        if !tile.room_ids.contains(&to.id) {
+            tile.room_ids.push(to.id.clone());
         }
 
         from.tile_ids.retain(|id| id != tile_id);
         to.tile_ids.push(tile_id.to_string());
-
-        if let Some(tile) = store.get_mut(tile_id) {
-            let to_id = to.id.clone();
-            if !tile.room_ids.contains(&to_id) {
-                tile.room_ids.push(to_id);
-            }
-        }
-
         TransferResult::Transferred
     }
 
     /// Remove a tile from a room (doesn't delete from store).
-    pub fn unfeed_tile(room: &mut Room, tile_id: &str) -> bool {
+    pub fn unfeed_tile(store: &mut TileStore, room: &mut Room, tile_id: &str) -> bool {
+        if let Some(tile) = store.get_mut(tile_id) {
+            tile.room_ids.retain(|id| *id != room.id);
+        }
         let before = room.tile_ids.len();
         room.tile_ids.retain(|id| id != tile_id);
         room.tile_ids.len() < before
@@ -246,39 +276,48 @@ impl TileRoomBridge {
     /// Get room statistics.
     pub fn room_stats(store: &TileStore, room: &Room) -> RoomStats {
         let tiles = store.by_room(&room.id);
-        let avg_confidence = if tiles.is_empty() {
-            0.0
-        } else {
-            tiles.iter().map(|t| t.confidence).sum::<f64>() / tiles.len() as f64
+        // One unknown confidence makes all three figures unknown (NaN). An
+        // empty room has 0.
+        let known = tiles.iter().all(|t| t.confidence.is_finite());
+        let figure = |value: f64| match (tiles.is_empty(), known) {
+            (true, _) => 0.0,
+            (false, true) => value,
+            (false, false) => f64::NAN,
         };
-        let min_confidence = tiles.iter().map(|t| t.confidence).fold(f64::MAX, f64::min);
-        let max_confidence = tiles.iter().map(|t| t.confidence).fold(f64::MIN, f64::max);
+        let count = tiles.len().max(1) as f64;
+        let avg_confidence = figure(tiles.iter().map(|t| t.confidence / count).sum());
+        let min_confidence = figure(tiles.iter().map(|t| t.confidence).fold(f64::MAX, f64::min));
+        let max_confidence = figure(tiles.iter().map(|t| t.confidence).fold(f64::MIN, f64::max));
         let domains: std::collections::HashSet<&str> =
             tiles.iter().map(|t| t.domain.as_str()).collect();
         RoomStats {
             tile_count: tiles.len(),
             temperature: room.temperature(),
             avg_confidence,
-            min_confidence: if tiles.is_empty() {
-                0.0
-            } else {
-                min_confidence
-            },
-            max_confidence: if tiles.is_empty() {
-                0.0
-            } else {
-                max_confidence
-            },
+            min_confidence,
+            max_confidence,
             domain_diversity: domains.len(),
-            capacity_fraction: room.tile_count() as f64 / room.max_tiles as f64,
+            // A room that holds nothing is full.
+            capacity_fraction: if room.max_tiles == 0 {
+                1.0
+            } else {
+                room.tile_count() as f64 / room.max_tiles as f64
+            },
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum FeedResult {
-    Fed { tile_id: String, room_id: String },
+    Fed {
+        tile_id: String,
+        room_id: String,
+    },
     RoomFull,
+    /// A different tile is already stored under this id.
+    IdConflict,
+    /// The confidence is NaN or infinite.
+    InvalidConfidence,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -287,6 +326,8 @@ pub enum TransferResult {
     NotInSource,
     DestFull,
     AlreadyInDest,
+    /// The room lists the tile but the store does not have it.
+    NotInStore,
 }
 
 #[derive(Debug, Clone)]
@@ -322,7 +363,7 @@ mod tests {
                 assert_eq!(tile_id, "t1");
                 assert_eq!(room_id, "r1");
             }
-            FeedResult::RoomFull => panic!("Room should not be full"),
+            other => panic!("expected Fed, got {other:?}"),
         }
         assert_eq!(room.tile_count(), 1);
         assert_eq!(store.len(), 1);
@@ -363,7 +404,7 @@ mod tests {
         );
         match result {
             FeedResult::RoomFull => {}
-            FeedResult::Fed { .. } => panic!("Should be full"),
+            other => panic!("should be full, got {other:?}"),
         }
         assert_eq!(room.tile_count(), 1);
     }
@@ -446,7 +487,7 @@ mod tests {
             StoredTile::new("t1", "Q?", "A.", "a", 0.9),
         );
         assert_eq!(room.tile_count(), 1);
-        let removed = TileRoomBridge::unfeed_tile(&mut room, "t1");
+        let removed = TileRoomBridge::unfeed_tile(&mut store, &mut room, "t1");
         assert!(removed);
         assert_eq!(room.tile_count(), 0);
         assert_eq!(store.len(), 1); // Tile still in store
