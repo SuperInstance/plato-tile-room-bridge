@@ -1,6 +1,6 @@
 [package]
 name = "plato-tile-room-bridge"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Bridge between tile storage and room engine — tiles flow into rooms, rooms emit tiles"
 license = "MIT"

@@ -33,6 +33,34 @@ fn main() {
 - `TileStore::insert` replaces a tile with the same id and keeps its rooms.
 - Lookups are linear; this is meant for small stores.
 
+## Installation
+
+```toml
+[dependencies]
+plato-tile-room-bridge = "0.2"
+```
+
+## Example
+
+See [`examples/basic.rs`](examples/basic.rs) for the smallest working use:
+
+```sh
+cargo run --example basic
+```
+
+## Limitations
+
+This is a 0.x research-grade crate: the API may change between minor versions, and it has not been independently audited. Where results are numerical, they are computed in floating point with tolerances, so validate against your own references before relying on them in production.
+
+## Links
+
+- API docs: https://docs.rs/plato-tile-room-bridge
+- crates.io: https://crates.io/crates/plato-tile-room-bridge
+- Sibling crate: [plato-midi-bridge](https://crates.io/crates/plato-midi-bridge)
+- Sibling crate: [plato-timing](https://crates.io/crates/plato-timing)
+- Sibling crate: [plato-runtime-kernel](https://crates.io/crates/plato-runtime-kernel)
+- Sibling crate: [plato-fleet-graph](https://crates.io/crates/plato-fleet-graph)
+
 ## License
 
 MIT
